@@ -735,42 +735,41 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
       }
     };
 
-    // Interpolated slots replay the frame with blended transforms and present between frames:
-    // slot k of N+1 goes out at base + k * interval / (N + 1), the native frame last.
-    // A display no faster than the native frame rate cannot show them, so present native frames right away.
-    const uint32_t slots =
-        gfx::presentation::display_shows_interpolation(schedule.intervalNanos) ? replay.slots : 0;
-    const uint32_t groupSize = slots + 1;
-    const auto deadline = [&](uint32_t slot) -> uint64_t {
-      return slots != 0 && schedule.baseNanos != 0 && schedule.intervalNanos != 0
-                 ? schedule.baseNanos + schedule.intervalNanos * slot / groupSize
-                 : 0;
-    };
+    // Presents follow the frame's plan (gfx/present_plan.hpp): interpolated slots replay the frame
+    // with blended or extrapolated transforms, and the native frame goes out first or last by mode.
+    // A display no faster than the native frame rate cannot show slots, so the native frame then
+    // presents right away.
+    const auto& plan = replay.plan;
+    const bool showSlots = gfx::presentation::display_shows_interpolation(schedule.intervalNanos);
     const auto admit = [&](uint64_t presentAt) {
       return !blockingPresent ||
              gfx::presentation::admit_display_present(std::max(presentAt, gfx::presentation::now_nanos()));
     };
-    for (uint32_t slot = 0; slot < slots; ++slot) {
-      // A slot that would only show after the next one is due adds latency without motion.
-      if (const uint64_t next = deadline(slot + 1); next != 0 && gfx::presentation::now_nanos() >= next) {
-        gfx::presentation::record_skipped_slot();
+    // Without slots to show, the native frame holds upstream's steady phase on the retrace grid when
+    // pacing is off, and presents as soon as it is ready when pacing is on (it lost its slots).
+    const bool planHasSlots = showSlots && plan.count > 1;
+    for (uint32_t index = 0; index < plan.count; ++index) {
+      const auto& planned = plan.presents[index];
+      if (planned.slot < 0) {
+        const bool steadyNative = !planHasSlots && !gx::frame_pacing_enabled() && schedule.intervalNanos != 0;
+        const uint64_t presentAt = planHasSlots ? planned.timeNanos
+                                   : steadyNative ? gfx::presentation::native_present_deadline(schedule)
+                                                  : 0;
+        present(encoder, true, admit(presentAt), presentAt, steadyNative);
         continue;
       }
-      if (!admit(deadline(slot))) {
+      if (!showSlots) {
+        continue;
+      }
+      if (gfx::should_skip_present(plan, index, gfx::presentation::now_nanos()) || !admit(planned.timeNanos)) {
         gfx::presentation::record_skipped_slot();
         continue;
       }
       const wgpu::CommandEncoderDescriptor slotDescriptor{.label = "Interpolated frame encoder"};
       auto slotEncoder = g_device.CreateCommandEncoder(&slotDescriptor);
-      replay.encode(slotEncoder, slot);
-      present(slotEncoder, false, true, deadline(slot), false);
+      replay.encode(slotEncoder, static_cast<uint32_t>(planned.slot));
+      present(slotEncoder, false, true, planned.timeNanos, false);
     }
-    // Without interpolation the native frame holds a steady phase on the retrace grid. A frame that
-    // lost its slots while interpolation is on keeps presenting as soon as it is ready.
-    const bool steadyNative = slots == 0 && gx::frame_interpolation_fps() == 0 && schedule.intervalNanos != 0;
-    const uint64_t nativeDeadline =
-        slots != 0 ? deadline(slots) : (steadyNative ? gfx::presentation::native_present_deadline(schedule) : 0);
-    present(encoder, true, admit(nativeDeadline), nativeDeadline, steadyNative);
 
     for (auto& callback : afterSubmitCallbacks) {
       if (callback) {
