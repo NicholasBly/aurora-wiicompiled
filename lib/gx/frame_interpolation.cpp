@@ -548,6 +548,7 @@ struct PreparedAffinePair {
   // Linear (palette) pairs: determinants of the 3x3 parts.
   float previousDeterminant = 1.0f;
   float currentDeterminant = 1.0f;
+  float minimumAxisCosine = 1.0f;
   bool linear = false;
   bool identical = false;
   bool valid = false;
@@ -662,6 +663,20 @@ float column_scale_product(const Mat3x4<float>& m) noexcept {
   return product;
 }
 
+// Smallest cosine between matching columns (axes) of the 3x3 parts; non-finite if any is.
+float minimum_axis_cosine(const Mat3x4<float>& a, const Mat3x4<float>& b) noexcept {
+  float minimum = 1.0f;
+  for (size_t column = 0; column < 3; ++column) {
+    const float cosine = gfx::axis_cosine(a.m0[column], a.m1[column], a.m2[column], b.m0[column], b.m1[column],
+                                          b.m2[column]);
+    if (!std::isfinite(cosine)) {
+      return cosine;
+    }
+    minimum = std::min(minimum, cosine);
+  }
+  return minimum;
+}
+
 float determinant3(const Mat3x4<float>& m) noexcept {
   return m.m0.x() * (m.m1.y() * m.m2.z() - m.m1.z() * m.m2.y()) -
          m.m0.y() * (m.m1.x() * m.m2.z() - m.m1.z() * m.m2.x()) +
@@ -707,6 +722,11 @@ PreparedAffinePair prepare_indexed_pair(const Mat3x4<float>& previous,
     pair.reject = PreparedAffinePair::Reject::Turned;
     return pair;
   }
+  pair.minimumAxisCosine = minimum_axis_cosine(previous, current);
+  if (!gfx::axes_blendable(pair.minimumAxisCosine, 0.5f)) {
+    pair.reject = PreparedAffinePair::Reject::Turned;
+    return pair;
+  }
   pair.valid = true;
   return pair;
 }
@@ -717,7 +737,8 @@ bool predictable(const PreparedAffinePair& pair, float weight) noexcept {
     return true;
   }
   if (pair.linear) {
-    return gfx::scale_blendable(pair.previousDeterminant, pair.currentDeterminant, weight);
+    return gfx::scale_blendable(pair.previousDeterminant, pair.currentDeterminant, weight) &&
+           gfx::axes_blendable(pair.minimumAxisCosine, weight);
   }
   if (!gfx::rotation_blendable(pair.quaternionDot, weight)) {
     return false;

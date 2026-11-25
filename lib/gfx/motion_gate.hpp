@@ -45,4 +45,33 @@ inline bool mirror_blendable(float previousDeterminant, float previousScaleProdu
 inline bool rotation_blendable(float quaternionDot, float weight) noexcept {
   return weight <= 1.0f || quaternionDot >= kPredictableQuaternionDot;
 }
+// Matrix palettes blend entry by entry, so a turn changes the result's size: a 180 degree turn
+// blended halfway collapses it and predicted past it stretches it. `minimumAxisCosine` is the
+// smallest cosine between matching axes (columns) of the two matrices: blending follows turns up to
+// 90 degrees, prediction up to about 23.
+constexpr float kPredictableAxisCosine = 0.92f;
+
+// Cosine between one axis (column) of each matrix. A collapsed axis (a flattened matrix, such as a
+// shadow projected onto the ground) has no direction, so it returns 1 and the other axes decide.
+// Non-finite input gives a non-finite result, which the gates reject.
+inline float axis_cosine(float ax, float ay, float az, float bx, float by, float bz) noexcept {
+  constexpr float kCollapsedLengthSquared = 1.0e-10f;
+  const float aa = ax * ax + ay * ay + az * az;
+  const float bb = bx * bx + by * by + bz * bz;
+  const float ab = ax * bx + ay * by + az * bz;
+  if (!std::isfinite(aa) || !std::isfinite(bb) || !std::isfinite(ab)) {
+    return NAN;
+  }
+  if (aa < kCollapsedLengthSquared || bb < kCollapsedLengthSquared) {
+    return 1.0f;
+  }
+  return ab / std::sqrt(aa * bb);
+}
+
+inline bool axes_blendable(float minimumAxisCosine, float weight) noexcept {
+  if (!std::isfinite(minimumAxisCosine) || minimumAxisCosine < 0.0f) {
+    return false;
+  }
+  return weight <= 1.0f || minimumAxisCosine >= kPredictableAxisCosine;
+}
 } // namespace aurora::gfx

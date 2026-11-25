@@ -135,6 +135,7 @@ TEST(PresentPlan, EffectivePeriodFollowsCapDisplayAndVsync) {
 #include "gfx/motion_gate.hpp"
 
 namespace {
+using aurora::gfx::axis_cosine;
 using aurora::gfx::mirror_blendable;
 using aurora::gfx::rotation_blendable;
 using aurora::gfx::scale_blendable;
@@ -158,6 +159,15 @@ TEST(MotionGate, OnlySolidMatricesCanMirror) {
   EXPECT_FALSE(mirror_blendable(-8.0f, 8.0f, 8.0f, 8.0f));       // scaled-up solid mirror
 }
 
+TEST(MotionGate, CollapsedAxesHaveNoDirection) {
+  EXPECT_NEAR(axis_cosine(1.0f, 0.0f, 0.0f, 0.0f, 2.0f, 0.0f), 0.0f, 1e-6f);   // 90 degrees
+  EXPECT_NEAR(axis_cosine(1.0f, 0.0f, 0.0f, -3.0f, 0.0f, 0.0f), -1.0f, 1e-6f); // turned around
+  // A flattened matrix (a ground shadow) has a zero-length axis: it neither blocks nor allows.
+  EXPECT_EQ(axis_cosine(0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f), 1.0f);
+  EXPECT_EQ(axis_cosine(1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f), 1.0f);
+  EXPECT_FALSE(std::isfinite(axis_cosine(NAN, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f)));  // still rejected
+}
+
 TEST(MotionGate, PredictionNeedsSteadyScale) {
   EXPECT_TRUE(scale_blendable(1.0f, 1.3f, 0.5f));    // interpolation may follow a zoom
   EXPECT_FALSE(scale_blendable(1.0f, 1.3f, 1.5f));   // prediction would overshoot it
@@ -170,5 +180,18 @@ TEST(MotionGate, PredictionNeedsSmallTurns) {
   EXPECT_TRUE(rotation_blendable(0.99619f, 1.5f));
   EXPECT_FALSE(rotation_blendable(0.86603f, 1.5f));
   EXPECT_TRUE(rotation_blendable(0.86603f, 0.5f));
+}
+} // namespace
+
+namespace {
+using aurora::gfx::axes_blendable;
+
+TEST(MotionGate, PaletteMatricesNeedAlignedAxes) {
+  // Smallest cosine between matching matrix axes. A 180 degree turn (cos -1) never blends; blending
+  // follows up to 90 degrees, prediction only about 23.
+  EXPECT_FALSE(axes_blendable(-1.0f, 0.5f));
+  EXPECT_TRUE(axes_blendable(0.5f, 0.5f));
+  EXPECT_FALSE(axes_blendable(0.5f, 1.5f));
+  EXPECT_TRUE(axes_blendable(0.95f, 1.5f));
 }
 } // namespace
