@@ -131,3 +131,44 @@ TEST(PresentPlan, EffectivePeriodFollowsCapDisplayAndVsync) {
   EXPECT_EQ(effective_present_period(165, 0, true), period_for(165));
 }
 } // namespace
+
+#include "gfx/motion_gate.hpp"
+
+namespace {
+using aurora::gfx::mirror_blendable;
+using aurora::gfx::rotation_blendable;
+using aurora::gfx::scale_blendable;
+
+TEST(MotionGate, MirroringNeverBlends) {
+  // Looking back can mirror the camera: blending through it squashes, predicting past it stretches.
+  EXPECT_FALSE(scale_blendable(-1.0f, 1.0f, 0.5f));
+  EXPECT_FALSE(scale_blendable(1.0f, -1.0f, 1.5f));
+  EXPECT_TRUE(scale_blendable(-1.0f, -1.0f, 1.5f));
+}
+
+TEST(MotionGate, OnlySolidMatricesCanMirror) {
+  // Determinant and product of the column lengths for each side. A sign flip between two solid
+  // matrices is a mirror; a flattened matrix (a shadow projected onto the ground) has no handedness,
+  // so blending it stays allowed.
+  EXPECT_FALSE(mirror_blendable(-1.0f, 1.0f, 1.0f, 1.0f));
+  EXPECT_TRUE(mirror_blendable(1.0f, 1.0f, 2.0f, 2.0f));
+  EXPECT_TRUE(mirror_blendable(0.0f, 1.0f, 1.0f, 1.0f));         // previous is flat
+  EXPECT_TRUE(mirror_blendable(1.0f, 1.0f, -1.0e-6f, 1.0f));     // current is flat, noise sign
+  EXPECT_TRUE(mirror_blendable(0.0f, 0.0f, 0.0f, 0.0f));         // both flat
+  EXPECT_FALSE(mirror_blendable(-8.0f, 8.0f, 8.0f, 8.0f));       // scaled-up solid mirror
+}
+
+TEST(MotionGate, PredictionNeedsSteadyScale) {
+  EXPECT_TRUE(scale_blendable(1.0f, 1.3f, 0.5f));    // interpolation may follow a zoom
+  EXPECT_FALSE(scale_blendable(1.0f, 1.3f, 1.5f));   // prediction would overshoot it
+  EXPECT_TRUE(scale_blendable(1.0f, 1.05f, 1.5f));
+  EXPECT_FALSE(scale_blendable(1.0f, 0.0f, 0.5f));
+}
+
+TEST(MotionGate, PredictionNeedsSmallTurns) {
+  // Quaternion dot = cos(half the turn). 10 degrees per frame predicts, 60 does not.
+  EXPECT_TRUE(rotation_blendable(0.99619f, 1.5f));
+  EXPECT_FALSE(rotation_blendable(0.86603f, 1.5f));
+  EXPECT_TRUE(rotation_blendable(0.86603f, 0.5f));
+}
+} // namespace
