@@ -195,3 +195,84 @@ TEST(MotionGate, PaletteMatricesNeedAlignedAxes) {
   EXPECT_TRUE(axes_blendable(0.95f, 1.5f));
 }
 } // namespace
+
+#include "gfx/texture_motion.hpp"
+
+#include <array>
+#include <cmath>
+
+namespace {
+using aurora::gfx::predict_texture_matrix;
+using TexMatrix = std::array<float, 12>;
+
+// Row-major 3x4: [r * 4 + c], column 3 is the translation.
+TexMatrix scroll(float scale, float s, float t) {
+  return {scale, 0.0f, 0.0f, s, 0.0f, scale, 0.0f, t, 0.0f, 0.0f, 1.0f, 0.0f};
+}
+
+TexMatrix predict(const TexMatrix& previous, const TexMatrix& current, float weight, bool* steady = nullptr) {
+  TexMatrix out{};
+  const bool ok = predict_texture_matrix(previous.data(), current.data(), weight, out.data());
+  if (steady != nullptr) {
+    *steady = ok;
+  }
+  return out;
+}
+
+// Distance from `expected` around a repeating texture: 0.99999 and 0 are the same spot.
+float wrapped_distance(float value, float expected) {
+  const float d = std::abs((value - expected) - std::round(value - expected));
+  return d;
+}
+} // namespace
+
+TEST(TextureMotion, ScrollKeepsMoving) {
+  const TexMatrix out = predict(scroll(1.0f, 0.1f, 0.0f), scroll(1.0f, 0.2f, 0.0f), 1.5f);
+  EXPECT_NEAR(out[3], 0.25f, 1e-6f);
+  EXPECT_NEAR(out[0], 1.0f, 1e-6f);
+}
+
+TEST(TextureMotion, SmoothBlendsBetweenFrames) {
+  const TexMatrix out = predict(scroll(1.0f, 0.1f, 0.4f), scroll(1.0f, 0.2f, 0.6f), 0.5f);
+  EXPECT_NEAR(out[3], 0.15f, 1e-6f);
+  EXPECT_NEAR(out[7], 0.5f, 1e-6f);
+}
+
+TEST(TextureMotion, WrappedScrollMovesForward) {
+  // 0.95 -> 0.05 is a forward step of 0.1 that wrapped, not a step back of 0.9.
+  EXPECT_LT(wrapped_distance(predict(scroll(1.0f, 0.95f, 0.0f), scroll(1.0f, 0.05f, 0.0f), 1.5f)[3], 0.1f), 1e-5f);
+  EXPECT_LT(wrapped_distance(predict(scroll(1.0f, 0.95f, 0.0f), scroll(1.0f, 0.05f, 0.0f), 0.5f)[3], 0.0f), 1e-5f);
+  // Not the step back: halfway along -0.9 would sit at 0.5.
+  EXPECT_GT(wrapped_distance(predict(scroll(1.0f, 0.95f, 0.0f), scroll(1.0f, 0.05f, 0.0f), 0.5f)[3], 0.5f), 0.4f);
+  // Repeats counted in whole units still wrap: 3.9 -> 4.1 on t.
+  EXPECT_NEAR(predict(scroll(1.0f, 0.0f, 3.9f), scroll(1.0f, 0.0f, 4.1f), 2.0f)[7], 4.3f, 1e-5f);
+}
+
+TEST(TextureMotion, NoWrapWhileTheMatrixChangesShape) {
+  // Not a pure scroll (scale changes), so the translation is taken as it is.
+  const TexMatrix out = predict(scroll(1.0f, 0.0f, 0.0f), scroll(1.1f, 0.9f, 0.0f), 1.5f);
+  EXPECT_NEAR(out[3], 1.35f, 1e-5f);
+  EXPECT_NEAR(out[0], 1.15f, 1e-5f);
+}
+
+TEST(TextureMotion, SuddenChangeKeepsTheCurrentMatrix) {
+  bool steady = true;
+  const TexMatrix current = scroll(2.0f, 0.3f, 0.0f);
+  const TexMatrix out = predict(scroll(1.0f, 0.2f, 0.0f), current, 1.5f, &steady);
+  EXPECT_FALSE(steady);
+  EXPECT_EQ(out, current);
+}
+
+TEST(TextureMotion, NonFiniteKeepsTheCurrentMatrix) {
+  bool steady = true;
+  TexMatrix previous = scroll(1.0f, 0.1f, 0.0f);
+  previous[3] = NAN;
+  const TexMatrix current = scroll(1.0f, 0.2f, 0.0f);
+  EXPECT_EQ(predict(previous, current, 1.5f, &steady), current);
+  EXPECT_FALSE(steady);
+}
+
+TEST(TextureMotion, WeightOneIsExactlyCurrent) {
+  const TexMatrix current = scroll(1.0f, 0.05f, 0.7f);
+  EXPECT_EQ(predict(scroll(1.0f, 0.95f, 0.6f), current, 1.0f), current);
+}
