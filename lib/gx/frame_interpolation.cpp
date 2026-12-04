@@ -6,6 +6,7 @@
 #include "../gfx/recording.hpp"
 #include "../gfx/presentation.hpp"
 #include "../gfx/motion_gate.hpp"
+#include "../gfx/texture_motion.hpp"
 
 // Guest matrices really do carry NaN/Inf, and the isfinite guards here keep them
 // out of the MatchEdge sort. Needs -fno-finite-math-only (see runtime/CMakeLists.txt).
@@ -32,6 +33,7 @@ namespace detail {
 std::atomic_uint32_t g_framePacingMode{0};
 std::atomic_uint32_t g_framePacingCap{0};
 std::atomic_bool g_frameInterpolationRecording{false};
+std::atomic_bool g_textureMotionPrediction{true};
 } // namespace detail
 
 thread_local int g_interpolationEncodeSlot = -1;
@@ -50,6 +52,8 @@ std::atomic_uint32_t s_diagFrozenMoved{0};
 std::atomic_uint32_t s_diagFrozenTurned{0};
 // Matched draws interpolated along the camera-rotation arc.
 std::atomic_uint32_t s_diagArc{0};
+std::atomic_uint32_t s_diagTextureMoving{0};
+std::atomic_uint32_t s_diagTextureKept{0};
 std::atomic_bool s_diagEligible{false};
 std::atomic_bool s_diagReplaySafe{true};
 std::atomic_uint64_t s_diagFramesSealed{0};
@@ -169,6 +173,9 @@ struct FrameTransformSnapshot {
     std::array<HashType, MaxPnMtx> slotHash{};
   };
   std::unique_ptr<IndexedMatrices> indexedMatrices;
+  // Texture matrices the draw's texgens use (GX_TEXMTX0..9); only the masked ones are copied.
+  uint16_t usedTexMtxMask = 0;
+  std::array<Mat3x4<float>, MaxTexMtx> texMtxs{};
 };
 
 struct FrameTransformEntry {
@@ -194,6 +201,7 @@ struct PendingUniformInterpolation {
   size_t projectionOffset = 0;
   size_t positionOffset = 0;
   size_t normalOffset = 0;
+  size_t texMtxOffset = 0;
   size_t currentMatrix = 0;
   uint32_t slot = 0;
   bool indexedMatrices = false;
@@ -564,6 +572,9 @@ struct PreparedTransformInterpolation {
   // Previous-frame entry the projection interpolates from. For a draw that borrowed
   // its matrices from a sibling, that is the sibling's partner.
   size_t previousProjectionEntry = kNoPreparedPair;
+  // The draw's own partner, for its texture matrices, and which of them move steadily.
+  size_t previousTextureEntry = kNoPreparedPair;
+  uint16_t textureSteadyMask = 0;
   bool indexedValid = false;
 
   PreparedTransformInterpolation() {
@@ -1397,6 +1408,8 @@ void finalize_frame_interpolation() noexcept {
     s_diagFrozenMoved.store(0, std::memory_order_relaxed);
     s_diagFrozenTurned.store(0, std::memory_order_relaxed);
     s_diagArc.store(0, std::memory_order_relaxed);
+    s_diagTextureMoving.store(0, std::memory_order_relaxed);
+    s_diagTextureKept.store(0, std::memory_order_relaxed);
   }
   if (eligible) {
     const auto schedule = gfx::presentation::present_schedule();
@@ -1546,6 +1559,45 @@ void finalize_frame_interpolation() noexcept {
       runStart = runEnd;
     }
 
+    // Which of a draw's texture matrices move steadily against its own partner, decided once per draw;
+    // the slots then predict exactly those. A sudden change keeps the real frame's matrix.
+    uint32_t textureMoving = 0;
+    uint32_t textureKept = 0;
+    const bool predictTextures = detail::g_textureMotionPrediction.load(std::memory_order_relaxed);
+    const auto prepareTextureMotion = [&](size_t currentIndex, const FrameTransformSnapshot& current,
+                                          PreparedTransformInterpolation& prepared) {
+      if (!predictTextures || current.usedTexMtxMask == 0) {
+        return;
+      }
+      const size_t partner = currentToPrevious[currentIndex];
+      if (partner >= s_previousFrameTransforms.size()) {
+        return;
+      }
+      const auto& previous = s_previousFrameTransforms[partner].transform;
+      const uint16_t shared = current.usedTexMtxMask & previous.usedTexMtxMask;
+      uint16_t steady = 0;
+      bool moving = false;
+      bool kept = false;
+      for (size_t i = 0; i < MaxTexMtx; ++i) {
+        if ((shared & (1u << i)) == 0 ||
+            std::memcmp(&previous.texMtxs[i], &current.texMtxs[i], sizeof(Mat3x4<float>)) == 0) {
+          continue;
+        }
+        moving = true;
+        float scratch[12];
+        if (gfx::predict_texture_matrix(reinterpret_cast<const float*>(&previous.texMtxs[i]),
+                                        reinterpret_cast<const float*>(&current.texMtxs[i]), 1.0f, scratch)) {
+          steady |= static_cast<uint16_t>(1u << i);
+        } else {
+          kept = true;
+        }
+      }
+      prepared.previousTextureEntry = partner;
+      prepared.textureSteadyMask = steady;
+      textureMoving += moving ? 1 : 0;
+      textureKept += kept ? 1 : 0;
+    };
+
     for (const auto& task : s_pendingUniformInterpolations) {
       if (task.currentTransformIndex >= preparedTransformState.size() ||
           preparedTransformState[task.currentTransformIndex] != 0) {
@@ -1593,8 +1645,11 @@ void finalize_frame_interpolation() noexcept {
         prepared.nonIndexedPairOffset = appendPreparedPair(
             previous.position, current.position, previous.normal, current.normal, false);
       }
+      prepareTextureMotion(task.currentTransformIndex, current, prepared);
     }
     s_diagFrozen.store(frozenPairs, std::memory_order_relaxed);
+    s_diagTextureMoving.store(textureMoving, std::memory_order_relaxed);
+    s_diagTextureKept.store(textureKept, std::memory_order_relaxed);
     s_diagFrozenMoved.store(frozenMoved, std::memory_order_relaxed);
     s_diagFrozenTurned.store(frozenTurned, std::memory_order_relaxed);
     s_diagArc.store(arcPairs, std::memory_order_relaxed);
@@ -1622,6 +1677,20 @@ void finalize_frame_interpolation() noexcept {
           interpolate_projection(previous.projection, current.projection, weight);
       std::memcpy(task.uniformData + task.projectionOffset, &interpolatedProjection,
                   sizeof(interpolatedProjection));
+      if (prepared.textureSteadyMask != 0 && prepared.previousTextureEntry < s_previousFrameTransforms.size()) {
+        const auto& texturePrevious = s_previousFrameTransforms[prepared.previousTextureEntry].transform;
+        for (size_t i = 0; i < MaxTexMtx; ++i) {
+          if ((prepared.textureSteadyMask & (1u << i)) == 0) {
+            continue;
+          }
+          Mat3x4<float> predicted{};
+          gfx::predict_texture_matrix(reinterpret_cast<const float*>(&texturePrevious.texMtxs[i]),
+                                      reinterpret_cast<const float*>(&current.texMtxs[i]), weight,
+                                      reinterpret_cast<float*>(&predicted));
+          std::memcpy(task.uniformData + task.texMtxOffset + i * sizeof(Mat3x4<float>), &predicted,
+                      sizeof(predicted));
+        }
+      }
 
       const auto interpolateMatrixSlot = [&](size_t currentIndex, size_t pairOffset) {
         if (pairOffset == kNoPreparedPair) {
@@ -1681,6 +1750,8 @@ void get_frame_interpolation_diagnostics(AuroraFrameInterpolationDiagnostics& di
   diagnostics.frozenMoved = s_diagFrozenMoved.load(std::memory_order_relaxed);
   diagnostics.frozenTurned = s_diagFrozenTurned.load(std::memory_order_relaxed);
   diagnostics.rotationCompensated = s_diagArc.load(std::memory_order_relaxed);
+  diagnostics.textureMotionDraws = s_diagTextureMoving.load(std::memory_order_relaxed);
+  diagnostics.textureMotionKept = s_diagTextureKept.load(std::memory_order_relaxed);
   diagnostics.eligible = s_diagEligible.load(std::memory_order_relaxed) ? 1 : 0;
   diagnostics.replaySafe = s_diagReplaySafe.load(std::memory_order_relaxed) ? 1 : 0;
   diagnostics.framesSealed = s_diagFramesSealed.load(std::memory_order_relaxed);
@@ -1756,6 +1827,12 @@ std::array<gfx::Range, MaxInterpolatedFrames> record_interpolation_draw(
       .viewportIdentity = viewportIdentity,
       .usedMatrixMask = usedPnMtxMask,
   };
+  snapshot.usedTexMtxMask = uniformLayout.usedTexMtxMask;
+  for (size_t i = 0; i < MaxTexMtx; ++i) {
+    if ((uniformLayout.usedTexMtxMask & (1u << i)) != 0) {
+      snapshot.texMtxs[i] = g_gxState.texMtxs[i];
+    }
+  }
   if (uniformLayout.indexedMatrices) {
     snapshot.indexedMatrices = acquire_indexed_matrices();
     // Only the used slots are copied; consumers mask with usedMatrixMask, so the stale
@@ -1817,6 +1894,7 @@ std::array<gfx::Range, MaxInterpolatedFrames> record_interpolation_draw(
           .projectionOffset = uniformLayout.projectionOffset,
           .positionOffset = uniformLayout.positionOffset,
           .normalOffset = uniformLayout.normalOffset,
+          .texMtxOffset = uniformLayout.texMtxOffset,
           .currentMatrix = uniformLayout.currentMatrix,
           .slot = sample,
           .indexedMatrices = uniformLayout.indexedMatrices,

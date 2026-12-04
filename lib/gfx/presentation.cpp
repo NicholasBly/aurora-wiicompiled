@@ -421,6 +421,14 @@ uint32_t aurora_get_frame_interpolation_fps() {
   return aurora::gx::frame_pacing_enabled() ? aurora::gx::frame_pacing_cap() : 0;
 }
 
+void aurora_set_texture_motion_prediction(bool enabled) {
+  aurora::gx::detail::g_textureMotionPrediction.store(enabled, std::memory_order_release);
+}
+
+bool aurora_get_texture_motion_prediction() {
+  return aurora::gx::detail::g_textureMotionPrediction.load(std::memory_order_acquire);
+}
+
 void aurora_set_frame_pacing(uint32_t mode, uint32_t capFps) {
   aurora::gx::set_frame_pacing(static_cast<aurora::gfx::PacingMode>(mode), capFps);
 }

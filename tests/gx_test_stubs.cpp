@@ -147,6 +147,7 @@ namespace detail {
 std::atomic_uint32_t g_framePacingMode{0};
 std::atomic_uint32_t g_framePacingCap{0};
 std::atomic_bool g_frameInterpolationRecording{false};
+std::atomic_bool g_textureMotionPrediction{true};
 }
 std::array<gfx::Range, MaxInterpolatedFrames> record_interpolation_draw(
     const FrameInterpolationDrawIdentity&, const Mat4x4<float>&, uint16_t,

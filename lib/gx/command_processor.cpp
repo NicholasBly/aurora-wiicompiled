@@ -567,6 +567,14 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
       const size_t projectionOffset = 16 + (cache.shaderInfo.lineMode != 0 ? 16 : 0);
       const size_t positionOffset = projectionOffset + sizeof(Mat4x4<float>);
       const size_t normalOffset = positionOffset + sizeof(Mat3x4<float>) * (MaxPnMtx + MaxTexMtx);
+      // postex_mtx[MaxPnMtx + i] is GX_TEXMTX0 + 3 * i.
+      const size_t texMtxOffset = positionOffset + sizeof(Mat3x4<float>) * MaxPnMtx;
+      uint16_t usedTexMtxMask = 0;
+      for (const auto& tcg : cache.config.shaderConfig.tcgs) {
+        if (tcg.mtx >= GX_TEXMTX0 && tcg.mtx <= GX_TEXMTX9) {
+          usedTexMtxMask |= static_cast<uint16_t>(1u << ((tcg.mtx - GX_TEXMTX0) / 3));
+        }
+      }
       const uint8_t* uniformData = sInterpolationUniform.data();
       Mat4x4<float> projection;
       std::memcpy(&projection, uniformData + projectionOffset, sizeof(projection));
@@ -591,6 +599,8 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
               .projectionOffset = projectionOffset,
               .positionOffset = positionOffset,
               .normalOffset = normalOffset,
+              .texMtxOffset = texMtxOffset,
+              .usedTexMtxMask = usedTexMtxMask,
               .currentMatrix = std::min<size_t>(state.currentPnMtx, MaxPnMtx - 1),
               .indexedMatrices = indexedMatrices,
           });

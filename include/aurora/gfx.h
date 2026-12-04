@@ -87,6 +87,10 @@ typedef struct {
   uint32_t frozenTurned;
   // Matched transforms interpolated along the camera-rotation arc.
   uint32_t rotationCompensated;
+  // Matched draws whose texture matrices moved this frame (scrolling, camera-driven), and of those,
+  // draws with a matrix that changed too suddenly to predict (kept as the real frame has it).
+  uint32_t textureMotionDraws;
+  uint32_t textureMotionKept;
   uint32_t eligible;
   uint32_t replaySafe;
   uint64_t framesSealed;
@@ -113,6 +117,11 @@ double aurora_get_effective_present_fps();
 // The getter returns the cap while pacing is on (0 for "match display" or off).
 void aurora_set_frame_interpolation_fps(uint32_t targetFps);
 uint32_t aurora_get_frame_interpolation_fps();
+
+// Inserted frames also predict (responsive) or blend (smooth) texture matrices, so scrolling and
+// camera-driven textures move with the rest of the frame. On by default.
+void aurora_set_texture_motion_prediction(bool enabled);
+bool aurora_get_texture_motion_prediction();
 
 // When enabled, draws whose pipeline is still compiling are skipped instead of stalling.
 void aurora_set_skip_unready_pipelines(bool enabled);

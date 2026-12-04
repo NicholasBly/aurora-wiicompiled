@@ -34,6 +34,10 @@ struct InterpolatedUniformLayout {
   size_t projectionOffset = 0;
   size_t positionOffset = 0;
   size_t normalOffset = 0;
+  // Texture matrices (GX_TEXMTX0..9), right after the position matrices, and which ones the
+  // draw's texgens use.
+  size_t texMtxOffset = 0;
+  uint16_t usedTexMtxMask = 0;
   // Slot the live matrix occupies; a compacted position region holds it at 0.
   size_t currentMatrix = 0;
   bool indexedMatrices = false;
@@ -46,6 +50,8 @@ extern std::atomic_uint32_t g_framePacingMode;
 extern std::atomic_uint32_t g_framePacingCap;
 // Latched per frame by begin_frame_interpolation.
 extern std::atomic_bool g_frameInterpolationRecording;
+// Inserted frames also predict/blend texture matrices (scrolling textures).
+extern std::atomic_bool g_textureMotionPrediction;
 } // namespace detail
 
 inline gfx::PacingMode frame_pacing_mode() noexcept {
